@@ -1,0 +1,114 @@
+name: Build SnowRunner Camera Reset
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y nasm gcc-mingw-w64-x86-64
+      - name: Adapt camera hook
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('src/nofollow.c')
+          c = p.read_text()
+          def replace(old, new):
+              global c
+              if c.count(old) != 1:
+                  raise SystemExit('Upstream changed; expected exactly one: ' + old[:80])
+              c = c.replace(old, new, 1)
+          replace('#define OFF_ENABLED  16', '#define OFF_COMMAND  19')
+          replace('"SRNFCAM2"', '"SRCTCAM1"')
+          replace('"v2.3"', '"reset-v0.1"')
+          replace('    say(" F8  = camera fix ON / OFF");', '    say(" F7 = reset to 0; F6 = reset to 180 degrees");')
+          replace('    if (!RegisterHotKey(NULL, 1, MOD_NOREPEAT, VK_F8))\n        say("Note: F8 is in use by another program, so the hotkey may not work.");\n    int enabled = 1, waitingShown = 0, notFoundTries = 0;', '''    if (!RegisterHotKey(NULL, 1, MOD_NOREPEAT, VK_F7) ||
+                  !RegisterHotKey(NULL, 2, MOD_NOREPEAT, VK_F6)) {
+                  say("F6 or F7 is already in use. Close the other app and restart.");
+                  getchar(); return 1;
+              }
+              int waitingShown = 0, notFoundTries = 0;''')
+          start = c.index('        set_byte(OFF_ENABLED,')
+          end = c.index('        for (;;) {', start)
+          c = c[:start] + '        set_byte(OFF_COMMAND, 0);\n        say("Ready: F7 / F6 while SnowRunner is focused.");\n' + c[end:]
+          start = c.index('                if (msg.wParam == 1) {')
+          end = c.index('\n                }', start) + len('\n                }')
+          c = c[:start] + '''                if (msg.wParam == 1 || msg.wParam == 2) {
+                    DWORD foreground = 0;
+                    GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+                    if (foreground != pid) continue;
+                    set_byte(OFF_COMMAND, (unsigned char)msg.wParam);
+                    say(msg.wParam == 1 ? "Requested 0 degrees" : "Requested 180 degrees");
+                }''' + c[end:]
+          c = c.replace('SnowRunner No-Follow Camera', 'SnowRunner Camera Reset')
+          p.write_text(c)
+          Path('src/hook.asm').write_text('''; Camera reset prototype. Loader layout retained from MIT upstream.
+          bits 64
+          default rel
+          blob:
+          retAddr: dq 0
+          magic: db 'SRCTCAM1'
+          times 19-($-blob) db 0
+          command: db 0
+          halfTurn: dd 3.141592653589793
+          times 96-($-blob) db 0
+          entry:
+              pushfq
+              cmp byte [command], 1
+              je .zero
+              cmp byte [command], 2
+              jne .done
+              movss xmm0, [halfTurn]
+              jmp .clear
+          .zero:
+              xorps xmm0, xmm0
+          .clear:
+              mov byte [command], 0
+          .done:
+              popfq
+              movss [rbx+0x1E8], xmm0
+              jmp [retAddr]
+          ''')
+          PY
+      - name: Build Windows executable
+        run: |
+          bash build.sh
+          mv build/SnowRunner_NoFollowCamera.exe build/SnowRunner_CameraReset.exe
+          cp LICENSE build/LICENSE.txt
+      - name: Test one-shot behavior on simulated camera
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('tests/sim.c')
+          s = p.read_text()
+          s = s[:s.index('int main()')]+'''int main(void) {
+              blob = mmap(0,4096,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_PRIVATE|MAP_ANON,-1,0);
+              if (blob == MAP_FAILED) return 1;
+              memcpy(blob,HOOK_BLOB,sizeof(HOOK_BLOB));
+              if (fabsf(call_hook(1.25f)-1.25f)>0.0001f) return 2;
+              blob[19] = 1;
+              if (fabsf(call_hook(1.25f))>0.0001f || blob[19]) return 3;
+              if (fabsf(call_hook(0.75f)-0.75f)>0.0001f) return 4;
+              blob[19] = 2;
+              if (fabsf(call_hook(0.75f)-3.14159265f)>0.0001f || blob[19]) return 5;
+              if (fabsf(call_hook(2.0f)-2.0f)>0.0001f) return 6;
+              puts("One-shot camera reset simulation passed");
+              return 0;
+          }
+          '''
+          Path('tests/reset_sim.c').write_text(s)
+          PY
+          gcc -O0 -mno-red-zone -o build/reset_sim tests/reset_sim.c -lm
+          ./build/reset_sim
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SnowRunner-CameraReset
+          path: |
+            build/SnowRunner_CameraReset.exe
+            build/LICENSE.txt
+          if-no-files-found: error
