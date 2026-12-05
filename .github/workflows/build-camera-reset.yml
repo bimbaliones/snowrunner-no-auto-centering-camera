@@ -15,6 +15,7 @@ jobs:
         run: |
           python3 - <<'PY'
           from pathlib import Path
+          import re
           p = Path('src/nofollow.c')
           c = p.read_text()
           def replace(old, new):
@@ -24,26 +25,36 @@ jobs:
               c = c.replace(old, new, 1)
           replace('#define OFF_ENABLED  16', '#define OFF_COMMAND  19')
           replace('"SRNFCAM2"', '"SRCTCAM1"')
-          replace('"v2.3"', '"reset-v0.1"')
+          replace('"v2.3"', '"reset-v0.2"')
           replace('    say(" F8  = camera fix ON / OFF");', '    say(" F7 = reset to 0; F6 = reset to 180 degrees");')
-          replace('    if (!RegisterHotKey(NULL, 1, MOD_NOREPEAT, VK_F8))\n        say("Note: F8 is in use by another program, so the hotkey may not work.");\n    int enabled = 1, waitingShown = 0, notFoundTries = 0;', '''    if (!RegisterHotKey(NULL, 1, MOD_NOREPEAT, VK_F7) ||
+          def replace_region(pattern, new, label):
+              global c
+              c, count = re.subn(pattern, lambda _: new, c, flags=re.M | re.S)
+              if count != 1:
+                  raise SystemExit(f"Could not uniquely locate {label}: {count} matches")
+              print(f"Patched {label}")
+          replace_region(
+              r'^[ \t]*if\s*\(\s*!RegisterHotKey\s*\(\s*NULL\s*,\s*1\s*,\s*MOD_NOREPEAT\s*,\s*VK_F8\s*\)\s*\).*?^[ \t]*int\s+enabled\s*=\s*1\s*,\s*waitingShown\s*=\s*0\s*,\s*notFoundTries\s*=\s*0\s*;',
+              '''    if (!RegisterHotKey(NULL, 1, MOD_NOREPEAT, VK_F7) ||
                   !RegisterHotKey(NULL, 2, MOD_NOREPEAT, VK_F6)) {
                   say("F6 or F7 is already in use. Close the other app and restart.");
                   getchar(); return 1;
               }
-              int waitingShown = 0, notFoundTries = 0;''')
-          start = c.index('        set_byte(OFF_ENABLED,')
-          end = c.index('        for (;;) {', start)
-          c = c[:start] + '        set_byte(OFF_COMMAND, 0);\n        say("Ready: F7 / F6 while SnowRunner is focused.");\n' + c[end:]
-          start = c.index('                if (msg.wParam == 1) {')
-          end = c.index('\n                }', start) + len('\n                }')
-          c = c[:start] + '''                if (msg.wParam == 1 || msg.wParam == 2) {
-                    DWORD foreground = 0;
-                    GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
-                    if (foreground != pid) continue;
-                    set_byte(OFF_COMMAND, (unsigned char)msg.wParam);
-                    say(msg.wParam == 1 ? "Requested 0 degrees" : "Requested 180 degrees");
-                }''' + c[end:]
+              int waitingShown = 0, notFoundTries = 0;''', 'hotkey registration')
+          replace_region(
+              r'^[ \t]*set_byte\s*\(\s*OFF_ENABLED\s*,[^;]*;.*?(?=^[ \t]*for\s*\(\s*;\s*;\s*\)\s*\{)',
+              '        set_byte(OFF_COMMAND, 0);\n        say("Ready: F7 / F6 while SnowRunner is focused.");\n', 'initial camera state')
+          replace_region(
+              r'^[ \t]*if\s*\(\s*msg\.wParam\s*==\s*1\s*\)\s*\{.*?^[ \t]*\}',
+              '''                if (msg.wParam == 1 || msg.wParam == 2) {
+                              DWORD foreground = 0;
+                              GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+                              if (foreground != pid) continue;
+                              set_byte(OFF_COMMAND, (unsigned char)msg.wParam);
+                              say(msg.wParam == 1 ? "Requested 0 degrees" : "Requested 180 degrees");
+                          }''', 'hotkey handler')
+          if re.search(r'\b(?:OFF_ENABLED|enabled)\b', c):
+              raise SystemExit('Unexpected old camera toggle references remain')
           c = c.replace('SnowRunner No-Follow Camera', 'SnowRunner Camera Reset')
           p.write_text(c)
           Path('src/hook.asm').write_text('''; Camera reset prototype. Loader layout retained from MIT upstream.
@@ -90,12 +101,12 @@ jobs:
               blob = mmap(0,4096,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_PRIVATE|MAP_ANON,-1,0);
               if (blob == MAP_FAILED) return 1;
               memcpy(blob,HOOK_BLOB,sizeof(HOOK_BLOB));
-              if (fabsf(call_hook(1.25f)-1.25f)>0.0001f) return 2;
+              if (fabsf(call_hook(1.25f)-1.25f)>0.0001f || fabsf(F(0x1E8)-1.25f)>0.0001f) return 2;
               blob[19] = 1;
-              if (fabsf(call_hook(1.25f))>0.0001f || blob[19]) return 3;
+              if (fabsf(call_hook(1.25f))>0.0001f || fabsf(F(0x1E8))>0.0001f || blob[19]) return 3;
               if (fabsf(call_hook(0.75f)-0.75f)>0.0001f) return 4;
               blob[19] = 2;
-              if (fabsf(call_hook(0.75f)-3.14159265f)>0.0001f || blob[19]) return 5;
+              if (fabsf(call_hook(0.75f)-3.14159265f)>0.0001f || fabsf(F(0x1E8)-3.14159265f)>0.0001f || blob[19]) return 5;
               if (fabsf(call_hook(2.0f)-2.0f)>0.0001f) return 6;
               puts("One-shot camera reset simulation passed");
               return 0;
